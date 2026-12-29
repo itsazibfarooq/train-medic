@@ -1,0 +1,171 @@
+# Failure signatures. Order does not matter.
+#
+# evidence:
+#   cause    the line itself names what broke (an exact error from the framework or OS)
+#   likely   points at a cause, but several underlying reasons are still possible
+#   symptom  something else broke first; never reported as the root cause
+#
+# class: optional. When no line of a class appears in the whole log, the report
+# says so, because knowing what did NOT happen narrows the search.
+#
+# To add a signature: add an entry here and a broken example or a unit test.
+
+[[rule]]
+id = "gpu.xid"
+layer = "hardware"
+evidence = "cause"
+class = "GPU hardware fault"
+pattern = 'NVRM: Xid|GPU has fallen off the bus'
+meaning = "The NVIDIA driver reported a GPU fault."
+advice = "Exclude this GPU or node, then resume from the last checkpoint. Look up the Xid code in NVIDIA's documentation."
+
+[[rule]]
+id = "gpu.ecc"
+layer = "hardware"
+evidence = "cause"
+class = "GPU hardware fault"
+pattern = '(?i)uncorrectable ECC error|double[- ]bit ECC'
+meaning = "GPU memory returned an uncorrectable error."
+advice = "Take the GPU out of service and resume from the last checkpoint."
+
+[[rule]]
+id = "gpu.oom"
+layer = "application"
+evidence = "likely"
+class = "out of memory"
+pattern = 'CUDA out of memory|OutOfMemoryError'
+meaning = "A GPU ran out of memory."
+advice = "Halve the micro-batch and double gradient accumulation to keep the effective batch size. If memory grew over many steps, look for tensors kept alive, such as a running sum of loss without .item()."
+
+[[rule]]
+id = "host.oom"
+layer = "application"
+evidence = "likely"
+class = "out of memory"
+pattern = "DefaultCPUAllocator: can't allocate memory|DefaultCPUAllocator: not enough memory|std::bad_alloc|^MemoryError"
+meaning = "The host ran out of memory."
+advice = "Reduce data loader workers, prefetching or the in-memory dataset."
+
+[[rule]]
+id = "gpu.device_assert"
+layer = "application"
+evidence = "likely"
+class = "code error"
+pattern = 'device-side assert triggered'
+meaning = "A check failed inside a GPU kernel, most often a label or token id outside the valid range."
+advice = "Rerun with CUDA_LAUNCH_BLOCKING=1 to get the real line, and check that ids are below the number of classes or the vocabulary size."
+
+[[rule]]
+id = "code.shape_mismatch"
+layer = "application"
+evidence = "cause"
+class = "code error"
+pattern = 'mat1 and mat2 shapes cannot be multiplied|The size of tensor a \(\d+\) must match|Sizes of tensors must match'
+meaning = "Two tensors have incompatible shapes."
+advice = "Compare the two shapes in the message with the layer sizes at the reported line."
+
+[[rule]]
+id = "code.device_mismatch"
+layer = "application"
+evidence = "cause"
+class = "code error"
+pattern = 'Expected all tensors to be on the same device'
+meaning = "Tensors on different devices were used together."
+advice = "Move the batch and any tensors created in the training step to the model's device."
+
+[[rule]]
+id = "code.dtype_mismatch"
+layer = "application"
+evidence = "cause"
+class = "code error"
+pattern = 'expected scalar type \w+ but found|must have the same dtype'
+meaning = "Tensors with different number types were used together."
+advice = "Cast the inputs to the layer's dtype, or run the step under autocast."
+
+[[rule]]
+id = "code.missing_module"
+layer = "application"
+evidence = "cause"
+class = "code error"
+pattern = "ModuleNotFoundError: No module named"
+meaning = "A Python package is missing from this environment."
+advice = "Install the named package in the environment that runs the job, on every node."
+
+[[rule]]
+id = "data.missing_file"
+layer = "application"
+evidence = "cause"
+class = "data or storage problem"
+pattern = 'FileNotFoundError: '
+meaning = "A file the job needs does not exist."
+advice = "Check the path in the message, and that the storage is mounted on this machine."
+
+[[rule]]
+id = "data.shared_memory"
+layer = "application"
+evidence = "cause"
+class = "data or storage problem"
+pattern = 'insufficient shared memory'
+meaning = "Data loader workers ran out of shared memory."
+advice = "Raise the container's shared memory (docker --shm-size), or lower num_workers."
+
+[[rule]]
+id = "data.worker_died"
+layer = "application"
+evidence = "likely"
+class = "data or storage problem"
+pattern = 'DataLoader worker \(pid[^)]*\) (?:is killed by signal|exited unexpectedly)'
+meaning = "A data loader worker process died."
+advice = "Rerun with num_workers=0 to see the real error. If it then works, suspect host memory or shared memory."
+
+[[rule]]
+id = "storage.disk_full"
+layer = "hardware"
+evidence = "cause"
+class = "data or storage problem"
+pattern = 'No space left on device'
+meaning = "The disk is full."
+advice = "Free space or move the output, and keep fewer checkpoints."
+
+[[rule]]
+id = "checkpoint.mismatch"
+layer = "application"
+evidence = "cause"
+class = "code error"
+pattern = 'Error\(s\) in loading state_dict'
+meaning = "The checkpoint does not match the model definition."
+advice = "Compare the missing and unexpected keys. A common reason is a 'module.' prefix from DDP or a changed config."
+
+[[rule]]
+id = "train.nonfinite_loss"
+layer = "application"
+evidence = "likely"
+class = "numerical instability"
+pattern = '''(?i)loss["']?\s*[:=]?\s*[-+]?(?:nan|inf(?:inity)?)\b'''
+meaning = "The loss became NaN or infinite."
+advice = "Look at the steps just before the first bad value. Try gradient clipping, a lower learning rate or warmup, and check the batch for invalid values."
+
+[[rule]]
+id = "dist.port_in_use"
+layer = "communication"
+evidence = "cause"
+class = "launch problem"
+pattern = 'EADDRINUSE|[Aa]ddress already in use'
+meaning = "The rendezvous port is already taken, often by a leftover process."
+advice = "Stop the old job or choose another MASTER_PORT."
+
+[[rule]]
+id = "dist.collective_timeout"
+layer = "communication"
+evidence = "symptom"
+pattern = 'Watchdog caught collective operation timeout|Timed out waiting \d+ms for (?:recv|send)'
+meaning = "Some ranks waited for a collective that others never joined."
+advice = "Find the first rank that stopped or took another code path. Raising the timeout rarely helps."
+
+[[rule]]
+id = "dist.connection_lost"
+layer = "communication"
+evidence = "symptom"
+pattern = 'Connection reset by peer|[Cc]onnection closed by (?:remote )?peer'
+meaning = "Another process closed its connection, usually because it had already failed."
+advice = "Look at the log of the rank that went away first."

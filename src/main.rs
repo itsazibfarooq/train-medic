@@ -1,1 +1,3 @@
+mod rules;
+
 fn main() {}
