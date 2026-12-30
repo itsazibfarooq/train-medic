@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
-use style::{ColorChoice, Screen, Style};
+use style::{width, ColorChoice, Screen, Style};
 
 const HELP: &str = "\
 Wraps a training job, watches it, and explains why it failed.
@@ -25,6 +25,8 @@ Usage:
 Options for run:
   --stall-after <seconds>   Warn after this long without output (default 600)
   --dir <path>              Where to keep logs and reports (default .train-medic)
+
+Options for both:
   --color <when>            auto, always or never (default auto)
 
 `run` exits with the job's own exit code.
@@ -91,19 +93,33 @@ fn run(mut args: lexopt::Parser) -> Result<ExitCode, lexopt::Error> {
     let mut screen = Screen::new(Style::new(color, std::io::stderr().is_terminal()));
     let (case, dir) = watch::run(&options, Rules::builtin(), &mut screen)
         .map_err(|e| format!("could not run {}: {e}", options.command[0]))?;
-    eprintln!("\n[train-medic] exit code {} after {:.1}s", case.exit_code, case.duration_ms as f64 / 1000.0);
     let mut report = Report::new(&case.diagnosis);
     report.rows.push(("Saved in", dir.display().to_string()));
-    eprint!("{}", report.plain());
+    if screen.style.fancy {
+        let mut summary = format!("exit code {} · ran {}", case.exit_code, report::duration(case.duration_ms));
+        // Very short jobs end before the first memory sample.
+        if case.peak_rss_bytes > 0 {
+            summary += &format!(" · peak memory {}", report::memory(case.peak_rss_bytes));
+        }
+        screen.write(&format!("\n{}", report.card(screen.style, width(libc::STDERR_FILENO), &summary)));
+    } else {
+        let seconds = case.duration_ms as f64 / 1000.0;
+        screen.write(&format!("\n[train-medic] exit code {} after {seconds:.1}s\n{}", case.exit_code, report.plain()));
+    }
     Ok(ExitCode::from(case.exit_code as u8))
 }
 
 fn diagnose(mut args: lexopt::Parser) -> Result<ExitCode, lexopt::Error> {
-    let path: PathBuf = match args.next()? {
-        Some(Value(path)) => path.into(),
-        Some(other) => return Err(other.unexpected()),
-        None => return Err("no log file given".into()),
-    };
+    let mut color = ColorChoice::Auto;
+    let mut path: Option<PathBuf> = None;
+    while let Some(arg) = args.next()? {
+        match arg {
+            Long("color") => color = args.value()?.parse()?,
+            Value(value) if path.is_none() => path = Some(value.into()),
+            other => return Err(other.unexpected()),
+        }
+    }
+    let path = path.ok_or("no log file given")?;
     let read = |e: std::io::Error| format!("could not read {}: {e}", path.display());
     let mut reader = BufReader::new(std::fs::File::open(&path).map_err(read)?);
     let mut analyzer = Analyzer::new(Rules::builtin());
@@ -114,6 +130,12 @@ fn diagnose(mut args: lexopt::Parser) -> Result<ExitCode, lexopt::Error> {
         analyzer.line(Stream::Log, &String::from_utf8_lossy(&bytes), number);
         bytes.clear();
     }
-    print!("{}", Report::new(&analyzer.diagnose(Outcome::Failure)).plain());
+    let report = Report::new(&analyzer.diagnose(Outcome::Failure));
+    let style = Style::new(color, std::io::stdout().is_terminal());
+    if style.fancy {
+        print!("{}", report.card(style, width(libc::STDOUT_FILENO), &path.display().to_string()));
+    } else {
+        print!("{}", report.plain());
+    }
     Ok(ExitCode::SUCCESS)
 }

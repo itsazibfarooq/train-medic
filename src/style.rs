@@ -141,3 +141,14 @@ impl Screen {
         self.mid_line = false;
     }
 }
+
+/// Columns in the terminal behind a file descriptor.
+pub fn width(fd: libc::c_int) -> usize {
+    // SAFETY: ioctl fills in the struct, and an error leaves it zeroed.
+    let size = unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        libc::ioctl(fd, libc::TIOCGWINSZ, &mut size);
+        size
+    };
+    if size.ws_col == 0 { 80 } else { size.ws_col as usize }
+}
