@@ -7,9 +7,10 @@
 use crate::analyze::{Analyzer, Diagnosis, Finding, Outcome, Stream};
 use crate::proc;
 use crate::rules::{Evidence, Layer, Rules};
+use crate::style::{Screen, Tone};
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -76,7 +77,7 @@ fn catch_signals() {
     }
 }
 
-pub fn run(options: &Options, rules: Rules) -> io::Result<(Case, PathBuf)> {
+pub fn run(options: &Options, rules: Rules, screen: &mut Screen) -> io::Result<(Case, PathBuf)> {
     let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     let dir = create_run_dir(&options.base_dir, started)?;
     let mut out = Tail::create(&dir.join("stdout.log"), Stream::Stdout)?;
@@ -94,6 +95,9 @@ pub fn run(options: &Options, rules: Rules) -> io::Result<(Case, PathBuf)> {
         if std::env::var_os(name).is_none() {
             command.env(name, "1");
         }
+    }
+    if screen.style.fancy {
+        screen.note(Tone::Info, &format!("watching {}", options.command.join(" ")));
     }
     let clock = Instant::now();
     let mut child = command.spawn()?;
@@ -113,7 +117,7 @@ pub fn run(options: &Options, rules: Rules) -> io::Result<(Case, PathBuf)> {
         let exited = child.try_wait()?;
         let now = clock.elapsed();
         // Read after checking for exit, so the last lines are never missed.
-        let moved = out.poll(&mut analyzer, now)? | err.poll(&mut analyzer, now)?;
+        let moved = out.poll(&mut analyzer, screen, now)? | err.poll(&mut analyzer, screen, now)?;
         if let Some(status) = exited {
             break status;
         }
@@ -140,15 +144,16 @@ pub fn run(options: &Options, rules: Rules) -> io::Result<(Case, PathBuf)> {
                 let used = proc::tree_usage(pid)?.cpu_seconds - cpu;
                 (elapsed > 0.0).then(|| (used / elapsed).max(0.0))
             });
-            note(&format!("no output for {}s; the job may be stuck", silent.as_secs()));
+            let message = format!("no output for {}s; the job may be stuck", silent.as_secs());
+            screen.note(Tone::Warning, &message);
             stalls.push(Stall { at_ms: millis(now), silent_ms: millis(silent), cpu_cores });
         }
         sleep(POLL);
     };
 
     let now = clock.elapsed();
-    out.finish(&mut analyzer, now);
-    err.finish(&mut analyzer, now);
+    out.finish(&mut analyzer, screen, now);
+    err.finish(&mut analyzer, screen, now);
 
     let signal = status.signal();
     if let (Some(before), Some(after)) = (oom_kills, proc::oom_kills()) {
@@ -235,7 +240,7 @@ impl Tail {
         Ok(Tail { reader: File::open(path)?, writer: Some(writer), stream, pending: Vec::new() })
     }
 
-    fn poll(&mut self, analyzer: &mut Analyzer, now: Duration) -> io::Result<bool> {
+    fn poll(&mut self, analyzer: &mut Analyzer, screen: &mut Screen, now: Duration) -> io::Result<bool> {
         let mut buffer = [0u8; 64 * 1024];
         let mut moved = false;
         loop {
@@ -244,45 +249,38 @@ impl Tail {
                 return Ok(moved);
             }
             moved = true;
-            // A closed terminal must not end the watch.
-            let _ = match self.stream {
-                Stream::Stdout => io::stdout().write_all(&buffer[..read]).and_then(|_| io::stdout().flush()),
-                _ => io::stderr().write_all(&buffer[..read]),
-            };
+            screen.job(self.stream, &buffer[..read]);
             self.pending.extend_from_slice(&buffer[..read]);
-            self.take_lines(analyzer, now);
+            self.take_lines(analyzer, screen, now);
         }
     }
 
-    fn take_lines(&mut self, analyzer: &mut Analyzer, now: Duration) {
+    fn take_lines(&mut self, analyzer: &mut Analyzer, screen: &mut Screen, now: Duration) {
         let mut start = 0;
         // Progress bars end their updates with \r, not \n.
         while let Some(length) = self.pending[start..].iter().position(|b| matches!(b, b'\n' | b'\r')) {
-            feed(analyzer, self.stream, &self.pending[start..start + length], now);
+            feed(analyzer, screen, self.stream, &self.pending[start..start + length], now);
             start += length + 1;
         }
         self.pending.drain(..start);
         if self.pending.len() > MAX_PENDING {
-            feed(analyzer, self.stream, &self.pending, now);
+            feed(analyzer, screen, self.stream, &self.pending, now);
             self.pending.clear();
         }
     }
 
-    fn finish(&mut self, analyzer: &mut Analyzer, now: Duration) {
+    fn finish(&mut self, analyzer: &mut Analyzer, screen: &mut Screen, now: Duration) {
         if !self.pending.is_empty() {
-            feed(analyzer, self.stream, &self.pending, now);
+            feed(analyzer, screen, self.stream, &self.pending, now);
         }
     }
 }
 
-fn feed(analyzer: &mut Analyzer, stream: Stream, bytes: &[u8], now: Duration) {
+fn feed(analyzer: &mut Analyzer, screen: &mut Screen, stream: Stream, bytes: &[u8], now: Duration) {
     if let Some(finding) = analyzer.line(stream, &String::from_utf8_lossy(bytes), millis(now)) {
-        note(&finding.meaning);
+        let tone = if finding.evidence == Evidence::Cause { Tone::Bad } else { Tone::Warning };
+        screen.note(tone, &finding.meaning);
     }
-}
-
-pub fn note(message: &str) {
-    let _ = writeln!(io::stderr(), "[train-medic] {message}");
 }
 
 fn millis(duration: Duration) -> u64 {
