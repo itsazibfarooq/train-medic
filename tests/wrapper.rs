@@ -96,3 +96,22 @@ fn reports_a_program_that_does_not_exist() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("/no/such/program"));
 }
+
+#[test]
+fn redirected_output_stays_plain() {
+    let (mut command, _) = medic("plain", &[], "echo 'ValueError: x' >&2; exit 1");
+    let output = command.output().unwrap();
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("[train-medic] exit code 1 after"), "{text}");
+    assert!(!text.contains(['\x1b', '│']), "{text}");
+}
+
+#[test]
+fn styled_messages_start_on_a_new_line_and_leave_stdout_alone() {
+    let (mut command, _) = medic("styled", &["--color", "always"], "echo out; printf 50%% >&2; exit 1");
+    let output = command.output().unwrap();
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.stdout, b"out\n");
+    assert!(text.contains("50%\x1b[0m\n"), "{text}");
+    assert!(text.contains("✚ train-medic") && text.contains("╰"), "{text}");
+}
