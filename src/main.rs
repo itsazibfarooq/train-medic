@@ -2,16 +2,18 @@ mod analyze;
 mod proc;
 mod report;
 mod rules;
+mod style;
 mod watch;
 
 use analyze::{Analyzer, Outcome, Stream};
 use lexopt::prelude::*;
 use report::Report;
 use rules::Rules;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+use style::{ColorChoice, Screen, Style};
 
 const HELP: &str = "\
 Wraps a training job, watches it, and explains why it failed.
@@ -23,6 +25,7 @@ Usage:
 Options for run:
   --stall-after <seconds>   Warn after this long without output (default 600)
   --dir <path>              Where to keep logs and reports (default .train-medic)
+  --color <when>            auto, always or never (default auto)
 
 `run` exits with the job's own exit code.
 ";
@@ -64,11 +67,13 @@ fn run(mut args: lexopt::Parser) -> Result<ExitCode, lexopt::Error> {
         base_dir: PathBuf::from(".train-medic"),
         stall_after: Duration::from_secs(600),
     };
+    let mut color = ColorChoice::Auto;
     while let Some(arg) = args.next()? {
         match arg {
             Long("stall-after") => {
                 options.stall_after = Duration::from_secs(args.value()?.parse()?);
             }
+            Long("color") => color = args.value()?.parse()?,
             Long("dir") => options.base_dir = args.value()?.into(),
             // Everything from the first plain word on belongs to the job.
             Value(program) => {
@@ -83,7 +88,8 @@ fn run(mut args: lexopt::Parser) -> Result<ExitCode, lexopt::Error> {
     if options.command.is_empty() {
         return Err("no command given; try: train-medic run -- python train.py".into());
     }
-    let (case, dir) = watch::run(&options, Rules::builtin())
+    let mut screen = Screen::new(Style::new(color, std::io::stderr().is_terminal()));
+    let (case, dir) = watch::run(&options, Rules::builtin(), &mut screen)
         .map_err(|e| format!("could not run {}: {e}", options.command[0]))?;
     eprintln!("\n[train-medic] exit code {} after {:.1}s", case.exit_code, case.duration_ms as f64 / 1000.0);
     let mut report = Report::new(&case.diagnosis);
