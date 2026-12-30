@@ -4,55 +4,71 @@ use crate::analyze::{Diagnosis, Finding, Status, Stream};
 use crate::rules::Layer;
 use std::fmt::Write;
 
-pub fn render(d: &Diagnosis) -> String {
-    let mut out = String::new();
-    let headline = match (d.status, &d.primary) {
-        (Status::Confirmed, Some(f)) => format!("Cause: {}", f.meaning),
-        (Status::Likely, Some(f)) => format!("Likely cause: {}", f.meaning),
-        (Status::SymptomsOnly, _) => {
-            "The cause is not in this log. Only after-effects were found:".to_string()
-        }
-        (Status::Unknown, _) => "The job failed, and no known failure pattern matched.".to_string(),
-        (Status::Stopped, _) => "The job was stopped from outside.".to_string(),
-        _ => "No problems found.".to_string(),
-    };
-    let _ = writeln!(out, "{headline}");
+/// What to tell the user, before any layout.
+pub struct Report {
+    pub headline: String,
+    pub rows: Vec<(&'static str, String)>,
+}
 
-    if let Some(f) = &d.primary {
-        evidence(&mut out, f);
-        let _ = writeln!(out, "  Layer:    {}", layer(f.layer));
-    }
-    if !matches!(d.status, Status::Healthy | Status::Stopped) {
+impl Report {
+    pub fn new(d: &Diagnosis) -> Report {
+        let headline = match (d.status, &d.primary) {
+            (Status::Confirmed, Some(f)) => format!("Cause: {}", f.meaning),
+            (Status::Likely, Some(f)) => format!("Likely cause: {}", f.meaning),
+            (Status::SymptomsOnly, _) => {
+                "The cause is not in this log. Only after-effects were found:".to_string()
+            }
+            (Status::Unknown, _) => "The job failed, and no known failure pattern matched.".to_string(),
+            (Status::Stopped, _) => "The job was stopped from outside.".to_string(),
+            _ => "No problems found.".to_string(),
+        };
+        let mut rows = Vec::new();
+        if let Some(f) = &d.primary {
+            rows.push(("Evidence", evidence(f)));
+            rows.push(("Layer", layer(f.layer).to_string()));
+        }
+        if matches!(d.status, Status::Healthy | Status::Stopped) {
+            return Report { headline, rows };
+        }
         // The first traceback is the closest to the cause.
         if let Some(t) = d.tracebacks.first() {
-            let _ = writeln!(out, "  Error:    {}{}", rank(t.rank), t.error);
+            rows.push(("Error", format!("{}{}", rank(t.rank), t.error)));
             if let Some(frame) = &t.user_frame {
-                let _ = writeln!(out, "  Where:    {}:{} in {}", frame.file, frame.line, frame.function);
+                rows.push(("Where", format!("{}:{} in {}", frame.file, frame.line, frame.function)));
             }
         }
         let numeric = d.primary.as_ref().is_some_and(|f| f.rule == "train.nonfinite_loss");
         if numeric && !d.last_losses.is_empty() {
             let losses: Vec<String> = d.last_losses.iter().map(|l| number(*l)).collect();
-            let _ = writeln!(out, "  Before:   loss {}", losses.join(", "));
+            rows.push(("Before", format!("loss {}", losses.join(", "))));
         }
         if let Some(f) = &d.primary {
-            let _ = writeln!(out, "  Try:      {}", f.advice);
+            rows.push(("Try", f.advice.clone()));
         }
         for f in &d.others {
-            let _ = writeln!(out, "  Also:     {}", f.meaning);
+            rows.push(("Also", f.meaning.clone()));
             if d.primary.is_none() {
-                evidence(&mut out, f);
-                let _ = writeln!(out, "  Try:      {}", f.advice);
+                rows.push(("Evidence", evidence(f)));
+                rows.push(("Try", f.advice.clone()));
             }
         }
         if !d.ruled_out.is_empty() {
-            let _ = writeln!(out, "  Not seen: {}", d.ruled_out.join(", "));
+            rows.push(("Not seen", d.ruled_out.join(", ")));
         }
+        Report { headline, rows }
     }
-    out
+
+    /// Simple text, for log files and pipes.
+    pub fn plain(&self) -> String {
+        let mut out = format!("{}\n", self.headline);
+        for (label, text) in &self.rows {
+            let _ = writeln!(out, "  {:<9} {text}", format!("{label}:"));
+        }
+        out
+    }
 }
 
-fn evidence(out: &mut String, f: &Finding) {
+fn evidence(f: &Finding) -> String {
     let place = match f.stream {
         Stream::Stdout => format!("stdout line {}", f.line_number),
         Stream::Stderr => format!("stderr line {}", f.line_number),
@@ -60,7 +76,7 @@ fn evidence(out: &mut String, f: &Finding) {
         Stream::System => "system".to_string(),
     };
     let times = if f.count > 1 { format!(", seen {} times", f.count) } else { String::new() };
-    let _ = writeln!(out, "  Evidence: {}{} ({place}{times})", rank(f.rank), f.line.trim());
+    format!("{}{} ({place}{times})", rank(f.rank), f.line.trim())
 }
 
 fn number(value: f64) -> String {

@@ -6,6 +6,7 @@ mod watch;
 
 use analyze::{Analyzer, Outcome, Stream};
 use lexopt::prelude::*;
+use report::Report;
 use rules::Rules;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -85,8 +86,9 @@ fn run(mut args: lexopt::Parser) -> Result<ExitCode, lexopt::Error> {
     let (case, dir) = watch::run(&options, Rules::builtin())
         .map_err(|e| format!("could not run {}: {e}", options.command[0]))?;
     eprintln!("\n[train-medic] exit code {} after {:.1}s", case.exit_code, case.duration_ms as f64 / 1000.0);
-    eprint!("{}", report::render(&case.diagnosis));
-    eprintln!("  Saved in: {}", dir.display());
+    let mut report = Report::new(&case.diagnosis);
+    report.rows.push(("Saved in", dir.display().to_string()));
+    eprint!("{}", report.plain());
     Ok(ExitCode::from(case.exit_code as u8))
 }
 
@@ -106,6 +108,6 @@ fn diagnose(mut args: lexopt::Parser) -> Result<ExitCode, lexopt::Error> {
         analyzer.line(Stream::Log, &String::from_utf8_lossy(&bytes), number);
         bytes.clear();
     }
-    print!("{}", report::render(&analyzer.diagnose(Outcome::Failure)));
+    print!("{}", Report::new(&analyzer.diagnose(Outcome::Failure)).plain());
     Ok(ExitCode::SUCCESS)
 }
